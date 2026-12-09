@@ -12,8 +12,8 @@
 stdenvNoCC.mkDerivation {
   pname = "volume-zoom";
   # Release tags must be v<version>; bump versionCode with every release.
-  version = "0.2.0";
-  versionCode = 3;
+  version = "0.3.0";
+  versionCode = 4;
 
   src = lib.fileset.toSource {
     root = ../..;
