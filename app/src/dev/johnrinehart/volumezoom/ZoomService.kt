@@ -10,25 +10,34 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 
-/** Filters the hardware volume keys (screen on) and drives [ZoomController]. */
+/**
+ * Filters the hardware volume keys (screen on) and delegates screen-off zone adjustments via
+ * [ScreenOffKeys] to drive [ZoomController].
+ */
 class ZoomService : AccessibilityService(), ZoomController.Host {
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var audio: AudioManager
+    private lateinit var power: PowerManager
     private lateinit var prefs: SharedPreferences
     private lateinit var hud: Hud
     private lateinit var controller: ZoomController
+    private lateinit var screenOffKeys: ScreenOffKeys
+    private lateinit var remoteBridge: RemoteVolumeBridge
     private val gain =
         Gain(
             onControlLost = {
                 handler.post {
                     Log.w(TAG, "lost control of session-0 effect")
-                    controller.zone?.let { hud.show(it, controller.step, settings(), "lost") }
+                    if (power.isInteractive) {
+                        controller.zone?.let { hud.show(it, controller.step, settings(), "lost") }
+                    }
                 }
             }
         )
@@ -36,6 +45,7 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
     /** Key codes whose ACTION_DOWN we consumed; their ACTION_UP must be consumed too. */
     private val consumed = mutableSetOf<Int>()
     private var receiverRegistered = false
+    private var screenReceiverRegistered = false
 
     private val volumeReceiver =
         object : BroadcastReceiver() {
@@ -46,15 +56,44 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
             }
         }
 
+    private val screenReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        releaseConsumedKeys()
+                        hud.detach()
+                        syncScreenOffKeys()
+                    }
+                    Intent.ACTION_SCREEN_ON -> syncScreenOffKeys()
+                }
+            }
+        }
+
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         controller.onSettingsChanged()
     }
 
     override fun onServiceConnected() {
         audio = getSystemService(AudioManager::class.java)
+        power = getSystemService(PowerManager::class.java)
         prefs = Prefs.get(this)
         hud = Hud(this)
         controller = ZoomController(this)
+        remoteBridge =
+            RemoteVolumeBridge(
+                controller = controller,
+                isActive = { screenOffKeys.isActive },
+                replayUnconsumed = ::replayUnconsumedScreenOffKey,
+            )
+        screenOffKeys =
+            ScreenOffKeys(
+                context = this,
+                audio = audio,
+                handler = handler,
+                onAdjustVolume = remoteBridge::onAdjustVolume,
+                onDeactivated = remoteBridge::releaseHeld,
+            )
 
         val filter =
             IntentFilter().apply {
@@ -67,6 +106,19 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
             registerReceiver(volumeReceiver, filter)
         }
         receiverRegistered = true
+
+        val screenFilter =
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, screenFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenReceiver, screenFilter)
+        }
+        screenReceiverRegistered = true
+
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         Log.i(TAG, "connected; floor=${floorIndex()} index=${streamIndex()}")
     }
@@ -116,13 +168,56 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
 
     private fun teardown() {
         if (!::controller.isInitialized) return
+        screenOffKeys.deactivate()
+        releaseConsumedKeys()
         controller.reset()
         hud.detach()
         if (receiverRegistered) {
             unregisterReceiver(volumeReceiver)
             receiverRegistered = false
         }
+        if (screenReceiverRegistered) {
+            unregisterReceiver(screenReceiver)
+            screenReceiverRegistered = false
+        }
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+    }
+
+    private fun syncScreenOffKeys() {
+        if (
+            controller.zone != null &&
+                !power.isInteractive &&
+                audio.mode == AudioManager.MODE_NORMAL
+        ) {
+            screenOffKeys.activate()
+        } else {
+            screenOffKeys.deactivate()
+        }
+    }
+
+    private fun replayUnconsumedScreenOffKey(key: ZoomController.Key) {
+        if (audio.mode == AudioManager.MODE_NORMAL) {
+            adjustStream(key)
+        } else {
+            screenOffKeys.deactivate()
+            val direction =
+                when (key) {
+                    ZoomController.Key.UP -> AudioManager.ADJUST_RAISE
+                    ZoomController.Key.DOWN -> AudioManager.ADJUST_LOWER
+                }
+            audio.adjustSuggestedStreamVolume(direction, AudioManager.USE_DEFAULT_STREAM_TYPE, 0)
+        }
+    }
+
+    private fun releaseConsumedKeys() {
+        val pending = consumed.toList()
+        consumed.clear()
+        for (code in pending) {
+            when (code) {
+                KeyEvent.KEYCODE_VOLUME_UP -> controller.onKeyUp(ZoomController.Key.UP)
+                KeyEvent.KEYCODE_VOLUME_DOWN -> controller.onKeyUp(ZoomController.Key.DOWN)
+            }
+        }
     }
 
     // --- ZoomController.Host ---
@@ -145,7 +240,8 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
                 ZoomController.Key.UP -> AudioManager.ADJUST_RAISE
                 ZoomController.Key.DOWN -> AudioManager.ADJUST_LOWER
             }
-        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        val flags = if (power.isInteractive) AudioManager.FLAG_SHOW_UI else 0
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, flags)
     }
 
     override fun setGain(db: Float?) {
@@ -153,7 +249,9 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
         if (db == null) {
             gain.release()
         } else if (!gain.set(db)) {
-            controller.zone?.let { hud.show(it, controller.step, settings(), "n/a") }
+            if (power.isInteractive) {
+                controller.zone?.let { hud.show(it, controller.step, settings(), "n/a") }
+            }
         }
     }
 
@@ -163,12 +261,14 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
         settings: ZoomController.Settings,
     ) {
         Log.i(TAG, "zone=$zone step=$step/${settings.steps}")
-        if (Prefs.hud(prefs)) hud.show(zone, step, settings)
+        syncScreenOffKeys()
+        if (Prefs.hud(prefs) && power.isInteractive) hud.show(zone, step, settings)
     }
 
     override fun hideZone() {
         Log.i(TAG, "zone off")
         hud.detach()
+        syncScreenOffKeys()
     }
 
     override fun schedule(delayMs: Long, action: () -> Unit): ZoomController.Cancellable {

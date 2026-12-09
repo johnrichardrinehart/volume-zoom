@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 /** Every public no-argument method except [setUp] is a test; see TestMain.kt. */
 class ZoomControllerTest {
 
-    private class FakeHost : ZoomController.Host {
+    private open class FakeHost : ZoomController.Host {
         var index = 5
         var floor = 1
         var ceiling = 25
@@ -325,5 +325,194 @@ class ZoomControllerTest {
         host.settings = ZoomController.Settings(maxAttenuationDb = 50f)
         c.onSettingsChanged()
         assertEquals(-10f, host.applied!!, 1e-6f)
+    }
+
+    // --- screen-off remote volume bridge ---
+
+    private class FakeRemoteSession(private val host: FakeHost, private val c: ZoomController) {
+        var active = false
+        val replayed = mutableListOf<Key>()
+        val bridge =
+            RemoteVolumeBridge(
+                controller = c,
+                isActive = { active },
+                replayUnconsumed = { key ->
+                    replayed += key
+                    if (host.mode) host.adjustStream(key)
+                },
+            )
+
+        fun sync(screenOn: Boolean) {
+            val shouldBeActive = c.zone != null && !screenOn && host.mode
+            if (active && !shouldBeActive) {
+                active = false
+                bridge.releaseHeld()
+            } else if (!active && shouldBeActive) {
+                active = true
+            }
+        }
+    }
+
+    fun screenOffFineStepsHoldAndMuteDoNotStickHeldKey() {
+        zoomIn()
+        val remote = FakeRemoteSession(host, c)
+        remote.sync(screenOn = false)
+        assertTrue(remote.active)
+
+        // Tap volume down -> step 1.
+        remote.bridge.onAdjustVolume(-1)
+        host.advance(80)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(1, c.step)
+        assertEquals(-3f, host.applied!!, 1e-6f)
+
+        // Hold volume down with duplicate down callbacks -> repeats to step 10 and stops.
+        remote.bridge.onAdjustVolume(-1)
+        host.advance(100)
+        remote.bridge.onAdjustVolume(-1) // duplicate while held: ignored
+        host.advance(10_000)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(10, c.step)
+        assertEquals(1, host.index)
+
+        // Fresh down press on step 10 mutes, tears down session, and does not leave held stuck.
+        remote.bridge.onAdjustVolume(-1)
+        remote.sync(screenOn = false)
+        assertNull(c.zone)
+        assertFalse(remote.active)
+        assertEquals(0, host.index)
+        assertNull(host.applied)
+
+        // After turning screen on and raising back to index 1, volume down still works normally.
+        host.advance(150)
+        host.index = 1
+        assertTrue(press(Key.DOWN, holdMs = 500))
+        assertEquals(Zone.FINE, c.zone)
+        assertEquals(0, c.step)
+    }
+
+    fun screenOffMuteDuringCallbackDeactivatesAndClearsHeld() {
+        // Mirror ZoomService where hideZone() deactivates ScreenOffKeys synchronously inside
+        // onKeyDown.
+        var active = false
+        lateinit var bridge: RemoteVolumeBridge
+        val syncingHost =
+            object : FakeHost() {
+                override fun hideZone() {
+                    super.hideZone()
+                    active = false
+                    bridge.releaseHeld()
+                }
+            }
+        val controller = ZoomController(syncingHost)
+        syncingHost.controller = controller
+        bridge =
+            RemoteVolumeBridge(
+                controller = controller,
+                isActive = { active },
+                replayUnconsumed = { syncingHost.adjustStream(it) },
+            )
+
+        // Enter fine mode and step to 10.
+        syncingHost.index = 1
+        assertTrue(controller.onKeyDown(Key.DOWN))
+        syncingHost.advance(500)
+        controller.onKeyUp(Key.DOWN)
+        syncingHost.advance(150)
+        active = true
+        repeat(10) {
+            bridge.onAdjustVolume(-1)
+            syncingHost.advance(80)
+            bridge.onAdjustVolume(0)
+            syncingHost.advance(150)
+        }
+        assertEquals(10, controller.step)
+        assertTrue(active)
+
+        // Mute press synchronously calls hideZone() -> active = false before onKeyDown returns.
+        bridge.onAdjustVolume(-1)
+        assertFalse(active)
+        assertNull(controller.zone)
+        assertEquals(0, syncingHost.index)
+
+        // Next volume-down press on screen-on must not be swallowed as a duplicate held key.
+        syncingHost.advance(150)
+        syncingHost.index = 1
+        assertTrue(controller.onKeyDown(Key.DOWN))
+        syncingHost.advance(500)
+        controller.onKeyUp(Key.DOWN)
+        assertEquals(Zone.FINE, controller.zone)
+    }
+
+    fun screenOffZoomOutReplaysStreamAdjustment() {
+        zoomIn()
+        val remote = FakeRemoteSession(host, c)
+        remote.sync(screenOn = false)
+
+        // Step down to 1, then back up to 0.
+        remote.bridge.onAdjustVolume(-1)
+        host.advance(80)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(1, c.step)
+
+        remote.bridge.onAdjustVolume(1)
+        host.advance(80)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(0, c.step)
+
+        // Fresh up press at fine step 0 zooms out and raises STREAM_MUSIC from 1 to 2.
+        remote.bridge.onAdjustVolume(1)
+        remote.sync(screenOn = false)
+        assertNull(c.zone)
+        assertFalse(remote.active)
+        assertEquals(2, host.index)
+        assertEquals(listOf(Key.UP), remote.replayed)
+    }
+
+    fun screenOffBoostStepsAndZoomOutReplaysDown() {
+        boostIn()
+        val remote = FakeRemoteSession(host, c)
+        remote.sync(screenOn = false)
+
+        remote.bridge.onAdjustVolume(1)
+        host.advance(80)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(1, c.step)
+        assertEquals(1.2f, host.applied!!, 1e-5f)
+
+        remote.bridge.onAdjustVolume(-1)
+        host.advance(80)
+        remote.bridge.onAdjustVolume(0)
+        host.advance(150)
+        assertEquals(0, c.step)
+
+        remote.bridge.onAdjustVolume(-1)
+        remote.sync(screenOn = false)
+        assertNull(c.zone)
+        assertEquals(24, host.index)
+        assertEquals(listOf(Key.DOWN), remote.replayed)
+    }
+
+    fun screenOnWhileHeldReleasesTimerAndKeepsZone() {
+        zoomIn()
+        val remote = FakeRemoteSession(host, c)
+        remote.sync(screenOn = false)
+
+        remote.bridge.onAdjustVolume(-1)
+        assertEquals(1, c.step)
+        assertEquals(1, host.pendingTimers)
+
+        // Screen turns on while key is still down -> session deactivates and cancels repeat.
+        remote.sync(screenOn = true)
+        assertFalse(remote.active)
+        assertEquals(0, host.pendingTimers)
+        host.advance(2000)
+        assertEquals(1, c.step)
+        assertEquals(Zone.FINE, c.zone)
     }
 }

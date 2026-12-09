@@ -32,8 +32,7 @@ louder, but it can't make already-loud, full-scale audio any louder. It also dri
 speaker harder; the phone's own speaker protection still applies.
 
 **Both:** a quick press at either end behaves as usual. Any other change to the media
-volume (system slider, switching to headphones or Bluetooth, screen-off key presses)
-leaves the zone.
+volume (system slider, switching to headphones or Bluetooth) leaves the zone.
 
 This works with nothing playing too, because on Pixel/AOSP the idle volume keys adjust
 media. On phones where idle keys change the ringer, turn off "Volume keys control media
@@ -47,16 +46,23 @@ A small indicator at the right edge shows the current step: blue for fine, orang
   (`flagRequestFilterKeyEvents`). It takes keys only when the audio mode is normal and the
   keys target media (playing, or idle on Pixel/AOSP), or while a zone is active. It never
   handles calls or the ringer.
+- `ScreenOffKeys` activates a silent remote `MediaSession` (`VolumeProvider`) inside
+  `ZoomService` only while a zone is active and the screen is off. Android routes screen-off
+  volume presses to that session so fine and boost steps keep working without waking the
+  screen, without a foreground service, and without a notification or icon. When the screen
+  wakes or the zone ends, the session is released immediately.
 - `Gain` puts a `DynamicsProcessing` effect on the global output mix (session 0), sets its
   input gain (a flat dB scaler), and adds a limiter for boost. The effect exists only
   while a zone is active. Otherwise the audio path is left alone.
-- `ZoomController` is the state machine. It has no Android dependencies and is unit
-  tested.
+- `ZoomController` and `RemoteVolumeBridge` form the state machine. They have no Android
+  dependencies and are unit tested.
 
 ## Limitations
 
-- Accessibility key filtering only works with the screen on. With the screen off, volume
-  keys go to the system, change the media index, and so leave fine mode.
+- Entering fine or boost mode (the initial edge hold) requires the screen to be on, because
+  Android bypasses accessibility key filters while the screen is off and the screen-off
+  `MediaSession` stays inactive outside a zone. Once zoomed in, volume keys continue to step,
+  mute, and zoom out with the screen off.
 - Global (session 0) effects are deprecated. They work on Pixels, but some OEMs or
   offloaded or hardware-tunneled playback can bypass them.
 - Another app holding a higher-priority global effect can take control. The indicator
