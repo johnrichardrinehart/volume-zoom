@@ -1,11 +1,15 @@
 package dev.johnrinehart.volumezoom
 
 import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -46,6 +50,9 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
     private val consumed = mutableSetOf<Int>()
     private var receiverRegistered = false
     private var screenReceiverRegistered = false
+    private var dreaming = false
+    private var inForeground = false
+    private val leaveForeground = Runnable { stopTransientForeground() }
 
     private val volumeReceiver =
         object : BroadcastReceiver() {
@@ -61,11 +68,20 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        dreaming = false
                         releaseConsumedKeys()
                         hud.detach()
                         syncScreenOffKeys()
                     }
                     Intent.ACTION_SCREEN_ON -> syncScreenOffKeys()
+                    Intent.ACTION_DREAMING_STARTED -> {
+                        dreaming = true
+                        Log.i(TAG, "dreaming=true")
+                    }
+                    Intent.ACTION_DREAMING_STOPPED -> {
+                        dreaming = false
+                        Log.i(TAG, "dreaming=false")
+                    }
                 }
             }
         }
@@ -111,6 +127,8 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
             IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_DREAMING_STARTED)
+                addAction(Intent.ACTION_DREAMING_STOPPED)
             }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(screenReceiver, screenFilter, RECEIVER_NOT_EXPORTED)
@@ -120,6 +138,7 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
         screenReceiverRegistered = true
 
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        ensureNotificationChannel()
         Log.i(TAG, "connected; floor=${floorIndex()} index=${streamIndex()}")
     }
 
@@ -135,13 +154,21 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
                 // Filters normally see no auto-repeat; if one shows up, follow the down edge.
                 if (event.repeatCount > 0) return event.keyCode in consumed
                 val eaten = controller.onKeyDown(key)
-                if (eaten) consumed += event.keyCode else consumed -= event.keyCode
+                // While dreaming (for example, the low-light charging clock), passing a volume key
+                // through wakes the dream and brightens the screen. Adjust STREAM_MUSIC via
+                // AudioManager with FLAG_SHOW_UI so Android draws its native volume bar without
+                // ending the dream.
+                val eatenForDream = !eaten && dreaming && mediaKeysActive(false)
+                if (eatenForDream) adjustStream(key)
+                val consume = eaten || eatenForDream
+                if (consume) consumed += event.keyCode else consumed -= event.keyCode
                 Log.d(
                     TAG,
-                    "down key=$key eaten=$eaten index=${streamIndex()} mode=${audio.mode} " +
-                        "music=${audio.isMusicActive} zone=${controller.zone} step=${controller.step}",
+                    "down key=$key eaten=$eaten dream=$eatenForDream index=${streamIndex()} " +
+                        "mode=${audio.mode} music=${audio.isMusicActive} zone=${controller.zone} " +
+                        "step=${controller.step}",
                 )
-                eaten
+                consume
             }
             KeyEvent.ACTION_UP -> {
                 val eaten = consumed.remove(event.keyCode)
@@ -168,6 +195,7 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
 
     private fun teardown() {
         if (!::controller.isInitialized) return
+        stopTransientForeground()
         screenOffKeys.deactivate()
         releaseConsumedKeys()
         controller.reset()
@@ -195,11 +223,66 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
         }
     }
 
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel =
+            NotificationChannel(
+                    FGS_CHANNEL_ID,
+                    getString(R.string.app_name),
+                    NotificationManager.IMPORTANCE_MIN,
+                )
+                .apply {
+                    setShowBadge(false)
+                    setSound(null, null)
+                }
+        nm.createNotificationChannel(channel)
+    }
+
+    /**
+     * Android 17's Background Audio Hardening silently drops AudioManager volume adjustments from
+     * background processes without a foreground service. Promote ZoomService briefly around
+     * adjustStreamVolume calls so mute, zoom-out, and dream stepping succeed without running a
+     * persistent service or requesting POST_NOTIFICATIONS.
+     */
+    private fun enterTransientForeground() {
+        handler.removeCallbacks(leaveForeground)
+        if (!inForeground) {
+            val notification =
+                Notification.Builder(this, FGS_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .setContentTitle(getString(R.string.app_name))
+                    .setOngoing(true)
+                    .build()
+            runCatching {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        startForeground(
+                            FGS_NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                        )
+                    } else {
+                        startForeground(FGS_NOTIFICATION_ID, notification)
+                    }
+                    inForeground = true
+                }
+                .onFailure { Log.w(TAG, "startForeground failed", it) }
+        }
+        handler.postDelayed(leaveForeground, FGS_HOLD_MS)
+    }
+
+    private fun stopTransientForeground() {
+        handler.removeCallbacks(leaveForeground)
+        if (!inForeground) return
+        inForeground = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+    }
+
     private fun replayUnconsumedScreenOffKey(key: ZoomController.Key) {
         if (audio.mode == AudioManager.MODE_NORMAL) {
             adjustStream(key)
         } else {
             screenOffKeys.deactivate()
+            enterTransientForeground()
             val direction =
                 when (key) {
                     ZoomController.Key.UP -> AudioManager.ADJUST_RAISE
@@ -240,6 +323,7 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
                 ZoomController.Key.UP -> AudioManager.ADJUST_RAISE
                 ZoomController.Key.DOWN -> AudioManager.ADJUST_LOWER
             }
+        enterTransientForeground()
         val flags = if (power.isInteractive) AudioManager.FLAG_SHOW_UI else 0
         audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, flags)
     }
@@ -283,6 +367,9 @@ class ZoomService : AccessibilityService(), ZoomController.Host {
 
     private companion object {
         const val TAG = "VolumeZoom"
+        const val FGS_CHANNEL_ID = "volume_adjust"
+        const val FGS_NOTIFICATION_ID = 1
+        const val FGS_HOLD_MS = 1000L
         const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         const val ACTION_STREAM_DEVICES_CHANGED = "android.media.STREAM_DEVICES_CHANGED_ACTION"
         const val EXTRA_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"

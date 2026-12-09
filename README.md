@@ -45,11 +45,16 @@ A small indicator at the right edge shows the current step: blue for fine, orang
 - `ZoomService` is an accessibility service that filters key events
   (`flagRequestFilterKeyEvents`). It takes keys only when the audio mode is normal and the
   keys target media (playing, or idle on Pixel/AOSP), or while a zone is active. It never
-  handles calls or the ringer.
+  handles calls or the ringer. While a screen saver (Dream) is active, it intercepts
+  unconsumed volume keys and adjusts `STREAM_MUSIC` directly so the native volume slider
+  appears without waking the dream. Around `adjustStreamVolume` calls, it briefly promotes
+  itself to a `specialUse` foreground service (1 s debounce, no `POST_NOTIFICATIONS`
+  permission) so Android 17's Background Audio Hardening permits mute, zoom-out, and dream
+  volume adjustments.
 - `ScreenOffKeys` activates a silent remote `MediaSession` (`VolumeProvider`) inside
   `ZoomService` only while a zone is active and the screen is off. Android routes screen-off
   volume presses to that session so fine and boost steps keep working without waking the
-  screen, without a foreground service, and without a notification or icon. When the screen
+  screen and without a persistent foreground service, notification, or icon. When the screen
   wakes or the zone ends, the session is released immediately.
 - `Gain` puts a `DynamicsProcessing` effect on the global output mix (session 0), sets its
   input gain (a flat dB scaler), and adds a limiter for boost. The effect exists only
